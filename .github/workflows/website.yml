@@ -31,7 +31,7 @@ jobs:
       - name: Build Website
         env:
           VITE_API_URL: ${{ secrets.PRODUCTION_API_URL || 'http://localhost:3000' }}
-        run: pnpm --filter ./apps/website-visitor... run build --if-present
+        run: pnpm --filter ./apps/website-visitor... run build
 
       # - name: Deploy Website to Netlify/Vercel
       #   uses: nwtgck/actions-netlify@v2.0
