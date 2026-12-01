@@ -1,113 +1,90 @@
-/**
- * apps/api-backend/src/server.ts
- * Cổng API & WebSocket xử lý các yêu cầu từ Mobile App và Web Dashboard
- */
-import express, { Request, Response } from 'express';
+import express from 'express';
 import cors from 'cors';
-import dotenv from 'dotenv';
-dotenv.config();
-import { Server } from 'socket.io';
-import http from 'http'; 
+import http from 'http';
+import { Server as SocketIOServer } from 'socket.io';
 import sql from 'mssql';
-
-import { exhibitBus } from './bus/exhibitBus';
-import { passDao } from './dao/passDao';
+import { ExhibitBus } from './bus/exhibitBus';
+import { PassDao } from './dao/passDao';
 
 const app = express();
+const server = http.createServer(app);
+
+const io = new SocketIOServer(server, {
+  cors: {
+    origin: '*',
+    methods: ['GET', 'POST', 'PUT', 'DELETE'],
+  },
+});
+
 const PORT = process.env.PORT || 3000;
 
-// Tự động thiết lập cấu hình DB từ biến môi trường .env
+app.use(cors());
+app.use(express.json({ limit: '25mb' }));
+app.use(express.urlencoded({ limit: '25mb', extended: true }));
+
 const dbConfig: sql.config = {
   user: process.env.DB_USER || 'sa',
-  password: process.env.DB_PASSWORD || 'Museum@Admin2026!',
-  server: process.env.DB_SERVER || '127.0.0.1',
-  port: 1433,
+  password: process.env.DB_PASSWORD || '123456',
+  server: process.env.DB_SERVER || 'localhost',
+  port: Number(process.env.DB_PORT) || 1433,
   database: process.env.DB_NAME || 'MuseumDB',
   options: {
-    encrypt: false,
-    trustServerCertificate: true,
+    encrypt: process.env.DB_ENCRYPT === 'true',
+    trustServerCertificate: process.env.DB_TRUST_CERT !== 'false',
   },
 };
 
-const server = http.createServer(app);
-// [UC-08 - Bước 2] Khởi tạo máy chủ WebSocket thời gian thực
-const io = new Server(server, {
-  cors: {
-    origin: "*", 
-    methods: ["GET", "POST"]
-  }
-});
+const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 
-app.use(cors());
-app.use(express.json({ limit: '50mb' }));
-app.use(express.urlencoded({ limit: '50mb', extended: true }));
-
-// ==========================================
-// HÀM PHỤ TRỢ: LƯU SỐ KHÁCH VÃNG LAI VÀO SQL
-// [UC-08 - Bước 4] Cập nhật số lượng khách vãng lai đang kết nối vào bảng SystemAnalytics
-// ==========================================
-async function updateSQLGuestCount(count: number) {
-  try {
-    let pool = await sql.connect(dbConfig);
-    await pool.request()
-      .input('count', sql.Int, count)
-      .query(`UPDATE SystemAnalytics SET LiveGuestCount = @count WHERE ID = 1;`);
-  } catch (err) {
-    console.error('Lỗi lưu khách vãng lai xuống SQL:', err);
-  }
+function isPassOlderThanOneDay(activationDate: any): boolean {
+  if (!activationDate) return false;
+  const activatedMs = new Date(activationDate).getTime();
+  if (Number.isNaN(activatedMs)) return false;
+  return Date.now() - activatedMs >= ONE_DAY_MS;
 }
 
-// ==========================================
-// WEBSOCKET: QUẢN LÝ ONLINE VÀ KHÁCH VÃNG LAI
-// [UC-08 - Bước 2, 3, 4, 5] Kết nối kênh WebSocket, nhận trạng thái phiên và tự động phát tín hiệu cập nhật
-// ==========================================
-io.on('connection', (socket) => {
-  socket.data.role = socket.handshake.query.role || 'ADMIN';
-  socket.data.tabId = socket.handshake.query.tabId || socket.id;
+async function setPassStatusSQL(passId: string, newStatus: string, usedDevices?: number) {
+  const pool = await sql.connect(dbConfig);
+  const reqSql = pool
+    .request()
+    .input('PassID', sql.VarChar(20), passId)
+    .input('Status', sql.NVarChar(50), newStatus);
 
-  // [UC-08 - Bước 4 & Bước 5] Tổng hợp số phiên khách đang mở ứng dụng và phát sự kiện UPDATE_CONNECTIONS
-  const broadcastGuestCount = () => {
-    const uniqueGuests = new Set<string>();
-    io.sockets.sockets.forEach((s) => {
-      if (s.data.role === 'GUEST') {
-        uniqueGuests.add(s.data.tabId);
-      }
-    });
-    
-    updateSQLGuestCount(uniqueGuests.size);
-    io.emit('UPDATE_CONNECTIONS', { total: uniqueGuests.size });
-  };
-
-  broadcastGuestCount();
-
-  // [UC-08 - Bước 3] Nhận tín hiệu cập nhật vai trò/phiên từ thiết bị khách tham quan
-  socket.on('UPDATE_ROLE', (data: { role: string; tabId?: string }) => {
-    socket.data.role = data.role;
-    if (data.tabId) socket.data.tabId = data.tabId;
-    broadcastGuestCount();
-  });
-
-  // [UC-08 - Bước 5] Tự động tính lại số người dùng trực tiếp khi có thiết bị ngắt kết nối
-  socket.on('disconnect', () => {
-    broadcastGuestCount();
-  });
-});
-
-const pendingReleaseTimers = new Map<string, NodeJS.Timeout>();
-const activePinHeartbeats = new Map<string, { lastSeen: number; sessions: number }>();
-
-function touchPinHeartbeat(passId: string, deltaSessions = 0) {
-  const current = activePinHeartbeats.get(passId) || { lastSeen: Date.now(), sessions: 0 };
-  current.lastSeen = Date.now();
-  current.sessions = Math.max(0, current.sessions + deltaSessions);
-  if (current.sessions === 0 && deltaSessions < 0) {
-    activePinHeartbeats.delete(passId);
+  if (typeof usedDevices === 'number') {
+    reqSql.input('UsedDevices', sql.Int, usedDevices);
+    await reqSql.query(`
+      UPDATE PassHistory
+      SET Status = @Status, UsedDevices = @UsedDevices
+      WHERE PassID = @PassID
+    `);
   } else {
-    activePinHeartbeats.set(passId, current);
+    await reqSql.query(`
+      UPDATE PassHistory
+      SET Status = @Status
+      WHERE PassID = @PassID
+    `);
   }
 }
 
-// Tự động giải phóng thiết bị nếu quá 45 giây không nhận được tín hiệu keepalive (đóng tab đột ngột / rớt mạng)
+const exhibitBus = new ExhibitBus(dbConfig);
+const passDao = new PassDao(dbConfig);
+
+// Theo dõi heartbeat theo từng mã PIN (hỗ trợ cả nhiều thiết bị dùng chung 1 mã)
+const activePinHeartbeats = new Map<string, { lastSeen: number; sessions: number }>();
+const pendingReleaseTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+function touchPinHeartbeat(passId: string, sessionDelta = 0) {
+  const cleanId = String(passId || '').trim().toUpperCase();
+  if (!cleanId) return;
+  const existing = activePinHeartbeats.get(cleanId);
+  const nextSessions = Math.max(1, (existing?.sessions || 0) + sessionDelta);
+  activePinHeartbeats.set(cleanId, {
+    lastSeen: Date.now(),
+    sessions: nextSessions,
+  });
+}
+
+// Tự động giải phóng thiết bị nếu quá 60 giây không nhận được tín hiệu keepalive
 setInterval(() => {
   const now = Date.now();
   activePinHeartbeats.forEach(async (info, passId) => {
@@ -119,192 +96,305 @@ setInterval(() => {
           await passDao.releaseDevice(passId);
         } catch (_err) {}
       }
+      io.emit('PASS_UPDATED', { passId });
+      io.emit('LIVE_STATS_UPDATED');
     }
   });
 }, 15000);
 
-function generateRandomPin(): string {
-  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  let pin = '';
-  for (let i = 0; i < 6; i++) {
-    pin += chars.charAt(Math.floor(Math.random() * chars.length));
+// Khởi tạo bảng & dữ liệu nền khi server khởi động
+async function ensureAnalyticsSchema() {
+  try {
+    const pool = await sql.connect(dbConfig);
+    await pool.request().query(`
+      IF OBJECT_ID('dbo.AnalyticsEvents', 'U') IS NULL
+      BEGIN
+        CREATE TABLE dbo.AnalyticsEvents (
+          EventID INT IDENTITY(1,1) PRIMARY KEY,
+          EventType NVARCHAR(50) NOT NULL,
+          ExhibitID NVARCHAR(50) NULL,
+          LangCode VARCHAR(10) NULL,
+          CreatedAt DATETIME NOT NULL DEFAULT GETDATE()
+        );
+      END
+    `);
+
+    await pool.request().query(`
+      IF NOT EXISTS (SELECT 1 FROM dbo.SystemAnalytics)
+      BEGIN
+        INSERT INTO dbo.SystemAnalytics (TotalOnline, TotalGuests, LangVI, LangEN, LangFR, LangJA, LangKO)
+        VALUES (0, 0, 0, 0, 0, 0, 0);
+      END
+    `);
+
+    await pool.request().query(`
+      IF COL_LENGTH('dbo.Exhibits', 'ReplayCount') IS NULL
+      BEGIN
+        ALTER TABLE dbo.Exhibits ADD ReplayCount INT NOT NULL DEFAULT 0;
+      END
+    `);
+
+    await pool.request().query(`
+      IF OBJECT_ID('dbo.PassHistory', 'U') IS NOT NULL
+      BEGIN
+        UPDATE dbo.PassHistory
+        SET UsedDevices = 0,
+            Status = CASE
+              WHEN UPPER(ISNULL(Status, '')) = 'REVOKED' THEN 'REVOKED'
+              WHEN ActivationDate IS NOT NULL AND DATEDIFF(SECOND, ActivationDate, GETDATE()) >= 86400 THEN 'MUST_CHANGE'
+              WHEN UPPER(ISNULL(Status, '')) = 'MUST_CHANGE' THEN 'MUST_CHANGE'
+              ELSE 'INACTIVE'
+            END
+        WHERE UsedDevices > 0 OR UPPER(ISNULL(Status, '')) = 'ACTIVE';
+      END
+    `);
+  } catch (err) {
+    console.error('Lỗi khởi tạo schema thống kê:', err);
   }
-  return pin;
 }
 
-// ==========================================
-// CÁC API CỦA HỆ THỐNG
-// ==========================================
-
-app.get('/api/health', (_req: Request, res: Response) => {
-  res.json({ status: 'OK', message: 'API Backend đang hoạt động!' });
-});
-
-// [UC-08 & UC-15] Lấy lịch sử mã vé và số thiết bị đang kết nối
-app.get('/api/passes/history', async (_req: Request, res: Response) => {
+// Health check
+app.get('/api/health', async (_req, res) => {
   try {
-    const history = await passDao.getAllPassHistory();
-    res.json(history);
-  } catch (error) {
-    res.status(500).json({ error: 'Lỗi tải lịch sử' });
+    await sql.connect(dbConfig);
+    res.json({ status: 'OK', database: dbConfig.database, timestamp: new Date().toISOString() });
+  } catch (err: any) {
+    res.status(500).json({ status: 'ERROR', message: err.message });
   }
 });
 
-app.get('/api/statistics/payments', async (_req: Request, res: Response) => {
+// ================= EXHIBITS API =================
+app.get('/api/exhibits', async (_req, res) => {
   try {
-    const stats = await passDao.get7DayPaymentStats();
-    res.json(stats);
-  } catch (error) {
-    res.status(500).json({ error: 'Lỗi server khi tải thống kê' });
-  }
-});
-
-// [UC-12 - Bước 2] & [UC-14 - Bước 2] API lấy danh sách hiện vật từ SQL Server
-app.get('/api/exhibits', async (_req: Request, res: Response) => {
-  try {
-    const data = await exhibitBus.getPublicExhibits();
+    const data = await exhibitBus.getAllExhibits();
     res.json(data);
-  } catch (error) {
-    res.status(500).json({ error: 'Lỗi server khi lấy dữ liệu hiện vật' });
+  } catch (err: any) {
+    res.status(500).json({ message: err.message || 'Lỗi tải danh sách hiện vật' });
   }
 });
 
-// [UC-12 - Bước 7 & Bước 8] API Thêm mới hồ sơ hiện vật và nội dung đa ngôn ngữ
-app.post('/api/exhibits', async (req: Request, res: Response) => {
+app.post('/api/exhibits', async (req, res) => {
   try {
-    await exhibitBus.createExhibit(req.body);
-    res.status(201).json({ success: true, message: 'Đã thêm hiện vật' });
-  } catch (error) {
-    // [UC-12 - Luồng ngoại lệ E3] Báo lỗi khi thêm hiện vật thất bại
-    res.status(500).json({ error: 'Lỗi server khi thêm hiện vật' });
+    const created = await exhibitBus.createExhibit(req.body);
+    io.emit('EXHIBITS_UPDATED', { action: 'CREATE', exhibit: created });
+    res.status(201).json(created);
+  } catch (err: any) {
+    res.status(400).json({ message: err.message || 'Lỗi tạo hiện vật' });
   }
 });
 
-// [UC-12 - Luồng thay thế A2] API Xóa toàn bộ hiện vật
-app.delete('/api/exhibits/all', async (_req: Request, res: Response) => {
+app.put('/api/exhibits/:id', async (req, res) => {
   try {
-    await exhibitBus.deleteAllExhibits();
-    res.json({ message: 'Đã xóa toàn bộ hiện vật!' });
-  } catch (err) {
-    res.status(500).json({ error: 'Lỗi khi xóa toàn bộ hiện vật' });
+    const updated = await exhibitBus.updateExhibit(req.params.id, req.body);
+    io.emit('EXHIBITS_UPDATED', { action: 'UPDATE', exhibit: updated });
+    res.json(updated);
+  } catch (err: any) {
+    res.status(400).json({ message: err.message || 'Lỗi cập nhật hiện vật' });
   }
 });
 
-// [UC-12 - Luồng thay thế A1] API Chỉnh sửa cập nhật thông tin hiện vật theo mã định danh
-app.put('/api/exhibits/:id', async (req: Request, res: Response) => {
+app.delete('/api/exhibits/:id', async (req, res) => {
   try {
-    await exhibitBus.updateExhibit(req.params.id as string, req.body);
-    res.json({ success: true, message: 'Đã cập nhật hiện vật' });
-  } catch (error) {
-    // [UC-12 - Luồng ngoại lệ E3] Báo lỗi khi sửa hiện vật thất bại
-    res.status(500).json({ error: 'Lỗi server khi sửa hiện vật' });
+    await exhibitBus.deleteExhibit(req.params.id);
+    io.emit('EXHIBITS_UPDATED', { action: 'DELETE', id: req.params.id });
+    res.json({ success: true });
+  } catch (err: any) {
+    res.status(400).json({ message: err.message || 'Lỗi xóa hiện vật' });
   }
 });
 
-// [UC-12 - Luồng thay thế A2] API Xóa một hồ sơ hiện vật theo mã định danh
-app.delete('/api/exhibits/:id', async (req: Request, res: Response) => {
+// ================= PASSES & PIN API =================
+app.get('/api/passes', async (_req, res) => {
   try {
-    await exhibitBus.deleteExhibit(req.params.id as string);
-    res.json({ success: true, message: 'Đã xóa hiện vật' });
-  } catch (error) {
-    // [UC-12 - Luồng ngoại lệ E3] Báo lỗi khi xóa hiện vật thất bại
-    res.status(500).json({ error: 'Lỗi server khi xóa hiện vật' });
+    const passes = await passDao.getAllPassHistory();
+    res.json(passes);
+  } catch (err: any) {
+    res.status(500).json({ message: err.message || 'Lỗi tải lịch sử mã PIN' });
   }
 });
 
-// [UC-15 - Bước 6 & Bước 7] API tạo mã PIN 6 ký tự và lưu thông tin mua vé
-app.post('/api/passes/buy', async (req: Request, res: Response) => {
+app.post('/api/passes/generate', async (req, res) => {
   try {
-    const passId = req.body?.passId || generateRandomPin();
-    const amount = req.body?.amount ?? 50000;
-    const packageType = req.body?.packageType || 'Vé Khách Lẻ (Online QR)';
-    const participantCount = req.body?.participantCount || 1;
-    const deviceLimit = req.body?.deviceLimit || 1;
-    const userIp = req.ip || req.socket.remoteAddress || '127.0.0.1';
+    const created = await passDao.createPass(req.body);
+    io.emit('PASS_UPDATED', { pass: created });
+    res.status(201).json(created);
+  } catch (err: any) {
+    res.status(400).json({ message: err.message || 'Lỗi sinh mã PIN' });
+  }
+});
 
-    const savedPass = await passDao.createPass(
-      passId, amount, userIp, packageType, participantCount, deviceLimit
+app.post('/api/passes/buy', async (req, res) => {
+  try {
+    const { packageType, customerName, phone, email, paymentMethod } = req.body || {};
+    const typeMap: Record<string, { passType: string; deviceLimit: number; fee: number }> = {
+      SINGLE_VISITOR: { passType: 'Vé Lẻ', deviceLimit: 1, fee: 40000 },
+      GROUP_VISITOR: { passType: 'Vé Nhóm (5 máy)', deviceLimit: 5, fee: 150000 },
+    };
+    const cfg = typeMap[String(packageType || 'SINGLE_VISITOR')] || typeMap.SINGLE_VISITOR;
+    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    let pinCode = '';
+    for (let i = 0; i < 6; i++) {
+      pinCode += chars.charAt(Math.floor(Math.random() * chars.length));
+    }
+
+    const created = await passDao.createPass({
+      passId: pinCode,
+      passType: cfg.passType,
+      deviceLimit: cfg.deviceLimit,
+      fee: cfg.fee,
+      customerName: customerName || 'Khách tham quan trực tuyến',
+      phone: phone || '',
+      email: email || '',
+      paymentMethod: paymentMethod || 'QR_BANKING',
+    });
+
+    io.emit('PASS_UPDATED', { pass: created });
+    res.status(201).json({
+      success: true,
+      pinCode,
+      pass: created,
+    });
+  } catch (err: any) {
+    res.status(400).json({ success: false, message: err.message || 'Lỗi mua vé trực tuyến' });
+  }
+});
+
+app.post('/api/passes/verify', async (req, res) => {
+  try {
+    const { passId } = req.body || {};
+    const cleanId = String(passId || '').trim().toUpperCase();
+    if (!cleanId) {
+      return res.status(400).json({ success: false, message: 'Vui lòng nhập mã PIN.' });
+    }
+
+    const historyBeforeVerify = await passDao.getAllPassHistory();
+    const targetPass = historyBeforeVerify.find(
+      (p: any) => String(p.PassID || '').trim().toUpperCase() === cleanId
     );
-    res.json({ success: true, message: 'Thanh toán thành công', data: savedPass });
-  } catch (error) {
-    res.status(500).json({ success: false, message: 'Lỗi server khi lưu vé' });
-  }
-});
 
-// [UC-15 - Bước 9 & Luồng ngoại lệ E4] API xác thực mã PIN và kích hoạt quyền sử dụng 24 giờ
-app.post('/api/passes/verify', async (req: Request, res: Response) => {
-  try {
-    const { passId } = req.body;
-    if (!passId) return res.status(400).json({ success: false, message: 'Vui lòng nhập mã PIN.' });
+    if (targetPass) {
+      const currentStatus = String(targetPass.Status || '').trim().toUpperCase();
+      if (
+        currentStatus === 'MUST_CHANGE' ||
+        (currentStatus !== 'UNUSED' &&
+          currentStatus !== 'REVOKED' &&
+          isPassOlderThanOneDay(targetPass.ActivationDate))
+      ) {
+        await setPassStatusSQL(cleanId, 'MUST_CHANGE', 0);
+        activePinHeartbeats.delete(cleanId);
+        io.emit('PASS_UPDATED', { passId: cleanId });
+        io.emit('LIVE_STATS_UPDATED');
+        return res.status(400).json({
+          success: false,
+          requireNewPin: true,
+          message:
+            'Mã PIN đã sử dụng đủ 1 ngày và đã đăng xuất. Vui lòng đổi/nhập mã PIN mới để tiếp tục.',
+        });
+      }
+    }
 
-    const cleanId = passId.trim().toUpperCase();
     if (pendingReleaseTimers.has(cleanId)) {
       clearTimeout(pendingReleaseTimers.get(cleanId)!);
       pendingReleaseTimers.delete(cleanId);
     }
 
     const result = await passDao.verifyAndActivatePass(cleanId);
-    if (!result.valid) return res.status(400).json({ success: false, message: result.message });
-
     touchPinHeartbeat(cleanId, 1);
-    res.json({ success: true, data: result });
-  } catch (error) {
-    res.status(500).json({ success: false, message: 'Lỗi server xác thực PIN' });
+    io.emit('PASS_UPDATED', { passId: cleanId });
+    io.emit('LIVE_STATS_UPDATED');
+    res.json({ success: true, ...result });
+  } catch (err: any) {
+    res.status(400).json({ success: false, message: err.message || 'Mã PIN không hợp lệ.' });
   }
 });
 
-// [UC-08 - Bước 3] Nhận tín hiệu heartbeat duy trì trạng thái phiên hoạt động của mã PIN
-app.post('/api/passes/keepalive', async (req: Request, res: Response) => {
+app.post('/api/passes/keepalive', async (req, res) => {
   try {
-    const { passId } = req.body;
-    if (!passId) return res.json({ valid: false });
-
-    const cleanId = passId.trim().toUpperCase();
-    if (pendingReleaseTimers.has(cleanId)) {
-      clearTimeout(pendingReleaseTimers.get(cleanId)!);
-      pendingReleaseTimers.delete(cleanId);
+    const { passId } = req.body || {};
+    const cleanId = String(passId || '').trim().toUpperCase();
+    if (!cleanId) {
+      return res.json({ valid: false, requireNewPin: false });
     }
 
-    const history = await passDao.getAllPassHistory();
-    const currentPass = history.find((p: any) => p.PassID === cleanId);
+    const allPasses = await passDao.getAllPassHistory();
+    const currentPass = allPasses.find(
+      (p: any) => String(p.PassID || '').trim().toUpperCase() === cleanId
+    );
 
-    if (!currentPass || currentPass.Status === 'REVOKED' || currentPass.Status === 'EXPIRED') {
-  activePinHeartbeats.delete(cleanId);
-  return res.json({ valid: false });
-}
+    const statusUpper = String(currentPass?.Status || '').trim().toUpperCase();
+    const reachedOneDay = currentPass ? isPassOlderThanOneDay(currentPass.ActivationDate) : false;
 
-if (currentPass.Status === 'INACTIVE' && currentPass.UsedDevices < currentPass.DeviceLimit) {
-  await passDao.verifyAndActivatePass(cleanId);
-  touchPinHeartbeat(cleanId, 1);
-  return res.json({ valid: true, status: 'ACTIVE' });
-}
+    if (
+      !currentPass ||
+      statusUpper === 'REVOKED' ||
+      statusUpper === 'EXPIRED' ||
+      statusUpper === 'MUST_CHANGE' ||
+      reachedOneDay
+    ) {
+      activePinHeartbeats.delete(cleanId);
+      if (currentPass && reachedOneDay && statusUpper !== 'REVOKED') {
+        await setPassStatusSQL(cleanId, 'MUST_CHANGE', 0);
+        io.emit('PASS_UPDATED', { passId: cleanId });
+        io.emit('LIVE_STATS_UPDATED');
+      }
+      return res.json({
+        valid: false,
+        requireNewPin: statusUpper === 'MUST_CHANGE' || reachedOneDay,
+      });
+    }
 
-touchPinHeartbeat(cleanId, 0);
-res.json({ valid: true, status: currentPass.Status });
+    if (statusUpper === 'INACTIVE' && Number(currentPass.UsedDevices) < Number(currentPass.DeviceLimit)) {
+      await passDao.verifyAndActivatePass(cleanId);
+      touchPinHeartbeat(cleanId, 1);
+      io.emit('PASS_UPDATED', { passId: cleanId });
+      io.emit('LIVE_STATS_UPDATED');
+      return res.json({ valid: true, status: 'ACTIVE', requireNewPin: false });
+    }
 
     touchPinHeartbeat(cleanId, 0);
-    res.json({ valid: true, status: currentPass.Status });
-  } catch (error) {
-    res.status(500).json({ valid: false });
+    res.json({ valid: true, status: currentPass.Status, requireNewPin: false });
+  } catch (err: any) {
+    res.status(500).json({ valid: false, message: err.message });
   }
 });
 
-// [UC-08 - Bước 5] Giải phóng thiết bị khi khách đăng xuất hoặc đóng phiên
-app.post('/api/passes/release', async (req: Request, res: Response) => {
+app.post('/api/passes/release', async (req, res) => {
   try {
-    const { passId, immediate } = req.body;
-    if (!passId) return res.json({ success: false });
+    const { passId, immediate } = req.body || {};
+    const cleanId = String(passId || '').trim().toUpperCase();
+    if (!cleanId) {
+      return res.json({ success: true, requireNewPin: false });
+    }
 
-    const cleanId = passId.trim().toUpperCase();
-    touchPinHeartbeat(cleanId, -1);
+    const allPasses = await passDao.getAllPassHistory();
+    const releasedPass = allPasses.find(
+      (p: any) => String(p.PassID || '').trim().toUpperCase() === cleanId
+    );
+    const reachedOneDay = releasedPass ? isPassOlderThanOneDay(releasedPass.ActivationDate) : false;
+    const isRevoked = String(releasedPass?.Status || '').trim().toUpperCase() === 'REVOKED';
 
     if (immediate) {
       if (pendingReleaseTimers.has(cleanId)) {
         clearTimeout(pendingReleaseTimers.get(cleanId)!);
         pendingReleaseTimers.delete(cleanId);
       }
+      activePinHeartbeats.delete(cleanId);
       await passDao.releaseDevice(cleanId);
-      return res.json({ success: true });
+
+      if (reachedOneDay && !isRevoked) {
+        await setPassStatusSQL(cleanId, 'MUST_CHANGE', 0);
+        io.emit('PASS_UPDATED', { passId: cleanId });
+        io.emit('LIVE_STATS_UPDATED');
+        return res.json({
+          success: true,
+          requireNewPin: true,
+          message: 'Đã đăng xuất sau 1 ngày sử dụng. Lần đăng nhập tiếp theo cần đổi mã PIN mới.',
+        });
+      }
+
+      io.emit('PASS_UPDATED', { passId: cleanId });
+      io.emit('LIVE_STATS_UPDATED');
+      return res.json({ success: true, requireNewPin: false });
     }
 
     if (pendingReleaseTimers.has(cleanId)) {
@@ -313,221 +403,216 @@ app.post('/api/passes/release', async (req: Request, res: Response) => {
 
     const timer = setTimeout(async () => {
       pendingReleaseTimers.delete(cleanId);
-      try {
-        await passDao.releaseDevice(cleanId);
-      } catch (err) {}
-    }, 2000);
+      const hb = activePinHeartbeats.get(cleanId);
+      if (!hb || Date.now() - hb.lastSeen > 25000) {
+        activePinHeartbeats.delete(cleanId);
+        try {
+          await passDao.releaseDevice(cleanId);
+          if (reachedOneDay && !isRevoked) {
+            await setPassStatusSQL(cleanId, 'MUST_CHANGE', 0);
+          }
+          io.emit('PASS_UPDATED', { passId: cleanId });
+          io.emit('LIVE_STATS_UPDATED');
+        } catch (_err) {}
+      }
+    }, 8000);
 
     pendingReleaseTimers.set(cleanId, timer);
-    res.json({ success: true });
-  } catch (error) {
-    res.status(500).json({ success: false });
+    res.json({ success: true, requireNewPin: reachedOneDay && !isRevoked });
+  } catch (err: any) {
+    res.status(400).json({ success: false, message: err.message });
   }
 });
 
-app.put('/api/passes/:id/revoke', async (req: Request, res: Response) => {
+app.put('/api/passes/:id/revoke', async (req, res) => {
   try {
-    const cleanId = (req.params.id as string).trim().toUpperCase();
+    const updated = await passDao.revokePass(req.params.id);
+    const cleanId = String(req.params.id || '').trim().toUpperCase();
     activePinHeartbeats.delete(cleanId);
-    await passDao.revokePass(cleanId);
-    res.json({ success: true, message: 'Đã khóa mã vé trong SQL' });
-  } catch (error) {
-    res.status(500).json({ success: false, message: 'Lỗi khi khóa mã vé' });
+    io.emit('PASS_UPDATED', { passId: cleanId });
+    io.emit('LIVE_STATS_UPDATED');
+    res.json(updated);
+  } catch (err: any) {
+    res.status(400).json({ message: err.message || 'Lỗi thu hồi mã PIN' });
   }
 });
 
-// ==========================================
-// CÁC API THỐNG KÊ MỚI (UC-09, UC-10, UC-11)
-// ==========================================
-
-// [UC-01 - Bước 5], [UC-05 - Bước 5], [UC-09, UC-10, UC-11] 1. Ghi nhận sự kiện hành vi từ Mobile App xuống SQL
-app.post('/api/analytics/event', async (req: Request, res: Response) => {
-  const { eventType, exhibitId, langCode } = req.body;
+// ================= ANALYTICS API =================
+app.post('/api/analytics/event', async (req, res) => {
   try {
+    const { eventType, exhibitId, langCode } = req.body || {};
+    const cleanType = String(eventType || '').trim().toUpperCase();
+    const cleanLang = String(langCode || 'VI').trim().toUpperCase();
+    const cleanExhibitId = exhibitId ? String(exhibitId).trim() : null;
+
+    if (!cleanType) {
+      return res.status(400).json({ message: 'Thiếu eventType' });
+    }
+
     const pool = await sql.connect(dbConfig);
-    await pool.request()
-      .input('EventType', sql.VarChar(50), eventType)
-      .input('ExhibitID', sql.VarChar(50), exhibitId || null)
-      .input('LangCode', sql.VarChar(10), (langCode || 'vi').toLowerCase())
+
+    await pool
+      .request()
+      .input('EventType', sql.NVarChar(50), cleanType)
+      .input('ExhibitID', sql.NVarChar(50), cleanExhibitId)
+      .input('LangCode', sql.VarChar(10), cleanLang)
       .query(`
-        INSERT INTO AnalyticsEvents (EventType, ExhibitID, LangCode, CreatedAt)
+        INSERT INTO dbo.AnalyticsEvents (EventType, ExhibitID, LangCode, CreatedAt)
         VALUES (@EventType, @ExhibitID, @LangCode, GETDATE())
       `);
 
-    // Nếu là sự kiện bắt đầu phát (UC-10), cập nhật cột ListenCount trong bảng Exhibits
-    if (eventType === 'PLAY_START' && exhibitId) {
-      await pool.request()
-        .input('ExhibitID', sql.VarChar(50), exhibitId)
-        .query(`UPDATE Exhibits SET ListenCount = ISNULL(ListenCount, 0) + 1 WHERE ExhibitID = @ExhibitID`);
-
-      // Cộng dồn tổng lượt nghe để /api/analytics/summary trả về đúng số liệu
-      await pool.request()
-        .query(`UPDATE SystemAnalytics SET TotalListens = ISNULL(TotalListens, 0) + 1 WHERE ID = 1`);
+    if (cleanType === 'PLAY_START' && cleanExhibitId) {
+      await pool
+        .request()
+        .input('ExhibitID', sql.NVarChar(50), cleanExhibitId)
+        .query(`
+          UPDATE dbo.Exhibits
+          SET ViewCount = ISNULL(ViewCount, 0) + 1
+          WHERE ExhibitID = @ExhibitID
+        `);
     }
 
+    if ((cleanType === 'REPLAY_EVENT' || cleanType === 'SEEK_BACKWARD') && cleanExhibitId) {
+      await pool
+        .request()
+        .input('ExhibitID', sql.NVarChar(50), cleanExhibitId)
+        .query(`
+          UPDATE dbo.Exhibits
+          SET ReplayCount = ISNULL(ReplayCount, 0) + 1
+          WHERE ExhibitID = @ExhibitID
+        `);
+    }
+
+    if (cleanType === 'LANGUAGE_CHANGE') {
+      const langColMap: Record<string, string> = {
+        VI: 'LangVI',
+        EN: 'LangEN',
+        FR: 'LangFR',
+        JA: 'LangJA',
+        KO: 'LangKO',
+      };
+      const colName = langColMap[cleanLang];
+      if (colName) {
+        await pool.request().query(`
+          UPDATE dbo.SystemAnalytics
+          SET ${colName} = ISNULL(${colName}, 0) + 1
+        `);
+      }
+    }
+
+    io.emit('LIVE_STATS_UPDATED');
     res.json({ success: true });
-  } catch (err) {
-    console.error('Lỗi ghi sự kiện thống kê SQL:', err);
-    res.status(500).json({ success: false, message: 'Lỗi ghi nhận thống kê vào SQL' });
-  }
-});
-
-// 2. Truy vấn và tổng hợp báo cáo cho Dashboard (UC-09, UC-10, UC-11)
-app.get('/api/analytics/reports', async (req: Request, res: Response) => {
-  // [UC-09, UC-10, UC-11 - Luồng thay thế A1] Lọc kết quả thống kê theo ngày, tuần hoặc tháng
-  const period = (req.query.period as string) || 'all';
-  let dateCondition = '';
-
-  if (period === 'day') {
-    dateCondition = 'AND CreatedAt >= DATEADD(DAY, -1, GETDATE())';
-  } else if (period === 'week') {
-    dateCondition = 'AND CreatedAt >= DATEADD(DAY, -7, GETDATE())';
-  } else if (period === 'month') {
-    dateCondition = 'AND CreatedAt >= DATEADD(DAY, -30, GETDATE())';
-  }
-
-  try {
-    const pool = await sql.connect(dbConfig);
-
-    // [UC-09 - Bước 2 & Bước 3] Truy vấn sự kiện chọn/đổi ngôn ngữ và tổng hợp số lượt theo từng ngôn ngữ
-    const langResult = await pool.request().query(`
-      SELECT LOWER(LangCode) AS langCode, COUNT(*) AS count
-      FROM AnalyticsEvents
-      WHERE EventType IN ('LANGUAGE_CHANGE', 'PLAY_START')
-        AND LangCode IS NOT NULL ${dateCondition}
-      GROUP BY LOWER(LangCode)
-      ORDER BY count DESC
-    `);
-
-    // [UC-10 - Bước 2, 3, 4] Truy vấn sự kiện PLAY_START, nhóm đếm theo từng hiện vật và sắp xếp giảm dần
-    const mostListenedResult = await pool.request().query(`
-      SELECT 
-        ev.ExhibitID AS exhibitId,
-        ISNULL(ex.ExhibitName, N'Hiện vật #' + ev.ExhibitID) AS exhibitName,
-        ISNULL(ex.ZoneCode, 1) AS zoneCode,
-        COUNT(*) AS playCount
-      FROM AnalyticsEvents ev
-      LEFT JOIN Exhibits ex ON ev.ExhibitID = ex.ExhibitID
-      WHERE ev.EventType = 'PLAY_START'
-        AND ev.ExhibitID IS NOT NULL ${dateCondition}
-      GROUP BY ev.ExhibitID, ex.ExhibitName, ex.ZoneCode
-      ORDER BY playCount DESC
-    `);
-
-    // [UC-11 - Bước 2, 3, 4] Truy vấn sự kiện REPLAY_EVENT & SEEK_BACKWARD, tổng hợp và sắp xếp thứ hạng nghe lại
-    const mostReplayedResult = await pool.request().query(`
-      SELECT 
-        ev.ExhibitID AS exhibitId,
-        ISNULL(ex.ExhibitName, N'Hiện vật #' + ev.ExhibitID) AS exhibitName,
-        ISNULL(ex.ZoneCode, 1) AS zoneCode,
-        SUM(CASE WHEN ev.EventType = 'REPLAY_EVENT' THEN 1 ELSE 0 END) AS replayCount,
-        SUM(CASE WHEN ev.EventType = 'SEEK_BACKWARD' THEN 1 ELSE 0 END) AS seekBackwardCount,
-        COUNT(*) AS totalReplays
-      FROM AnalyticsEvents ev
-      LEFT JOIN Exhibits ex ON ev.ExhibitID = ex.ExhibitID
-      WHERE ev.EventType IN ('REPLAY_EVENT', 'SEEK_BACKWARD')
-        AND ev.ExhibitID IS NOT NULL ${dateCondition}
-      GROUP BY ev.ExhibitID, ex.ExhibitName, ex.ZoneCode
-      ORDER BY totalReplays DESC
-    `);
-
-    res.json({
-      success: true,
-      languages: langResult.recordset,
-      mostListened: mostListenedResult.recordset,
-      mostReplayed: mostReplayedResult.recordset
-    });
-  } catch (err) {
-    // [UC-09, UC-10, UC-11 - Luồng ngoại lệ E1] Trả về thông báo lỗi khi truy vấn thống kê thất bại
-    console.error('Lỗi truy vấn báo cáo thống kê SQL:', err);
-    res.status(500).json({ success: false, message: 'Không tải được dữ liệu thống kê từ SQL Server' });
-  }
-});
-
-// [UC-08 - Bước 4] 3. Thống kê tổng quan cho Dashboard (khách vãng lai, tổng lượt nghe, thiết bị đang online)
-app.get('/api/analytics/summary', async (_req: Request, res: Response) => {
-  try {
-    const pool = await sql.connect(dbConfig);
-
-    const sysResult = await pool.request().query(`SELECT LiveGuestCount, TotalListens FROM SystemAnalytics WHERE ID = 1`);
-    const sysData = sysResult.recordset[0] || { LiveGuestCount: 0, TotalListens: 0 };
-
-    const onlineResult = await pool.request().query(`
-      SELECT ISNULL(SUM(UsedDevices), 0) AS TotalOnline
-      FROM PassHistory
-      WHERE Status IN ('Active', 'ACTIVE')
-      AND ActivationDate IS NOT NULL
-      AND GETDATE() <= DATEADD(hour, 24, ActivationDate)
-    `);
-    const totalOnline = onlineResult.recordset[0]?.TotalOnline ?? 0;
-
-    res.json({
-      success: true,
-      liveGuestCount: sysData.LiveGuestCount,
-      totalListens: sysData.TotalListens,
-      totalOnline: totalOnline
-    });
-  } catch (error) {
-    console.error('Lỗi lấy thống kê SQL:', error);
-    res.status(500).json({ success: false });
-  }
-});
-
-// ==========================================
-// KHỞI TẠO VÀ ĐỒNG BỘ CẤU TRÚC BẢNG SQL KHI KHỞI ĐỘNG
-// [UC-08, UC-09, UC-10, UC-11, UC-12] Đảm bảo các bảng dữ liệu sẵn sàng trên SQL Server
-// ==========================================
-async function checkAndInitSQL() {
-  try {
-    const pool = await sql.connect(dbConfig);
-    console.log('✅ Đã kết nối SQL Server (MuseumDB) thành công!');
-
-    await pool.request().query(`
-      IF COL_LENGTH('Exhibits', 'ListenCount') IS NULL
-      BEGIN
-        ALTER TABLE Exhibits ADD ListenCount INT DEFAULT 0 WITH VALUES;
-      END
-
-      IF NOT EXISTS (SELECT * FROM sysobjects WHERE name='SystemAnalytics' AND xtype='U')
-      BEGIN
-        CREATE TABLE SystemAnalytics (
-          ID INT PRIMARY KEY DEFAULT 1,
-          LiveGuestCount INT DEFAULT 0,
-          TotalListens INT DEFAULT 0
-        );
-        INSERT INTO SystemAnalytics (ID, LiveGuestCount, TotalListens) VALUES (1, 0, 0);
-      END
-
-      IF NOT EXISTS (SELECT * FROM sys.tables WHERE name = 'AnalyticsEvents')
-      BEGIN
-        CREATE TABLE AnalyticsEvents (
-            EventID INT IDENTITY(1,1) PRIMARY KEY,
-            EventType VARCHAR(50) NOT NULL,
-            ExhibitID VARCHAR(50) NULL,
-            LangCode VARCHAR(10) NULL,
-            CreatedAt DATETIME DEFAULT GETDATE()
-        );
-      END
-
-      -- Dọn dẹp các phiên online bị kẹt từ lần chạy trước
-      IF EXISTS (SELECT * FROM sys.tables WHERE name = 'PassHistory')
-      BEGIN
-        UPDATE PassHistory
-        SET UsedDevices = 0,
-            Status = CASE WHEN Status IN ('Active', 'ACTIVE') THEN 'INACTIVE' ELSE Status END
-        WHERE ISNULL(UsedDevices, 0) > 0;
-      END
-
-      UPDATE SystemAnalytics SET LiveGuestCount = 0 WHERE ID = 1;
-    `);
-    console.log('✅ Đã đồng bộ cấu trúc bảng SQL và dọn sạch phiên treo thành công!');
   } catch (err: any) {
-    console.error('❌ LỖI KẾT NỐI SQL SERVER:', err.message);
+    res.status(500).json({ message: err.message || 'Lỗi ghi nhận sự kiện thống kê' });
   }
-}
+});
 
-// Chạy server
-server.listen(PORT, () => {
-  console.log(`🚀 Server đang chạy tại: http://localhost:${PORT}`);
-  checkAndInitSQL();
+app.get('/api/analytics/summary', async (req, res) => {
+  try {
+    const range = String(req.query.range || 'all').toLowerCase();
+    let dateFilterSql = '';
+    if (range === 'day' || range === 'today') {
+      dateFilterSql = `WHERE CreatedAt >= DATEADD(day, -1, GETDATE())`;
+    } else if (range === 'week' || range === '7d') {
+      dateFilterSql = `WHERE CreatedAt >= DATEADD(day, -7, GETDATE())`;
+    }
+
+    const pool = await sql.connect(dbConfig);
+
+    const onlineRes = await pool.request().query(`
+      SELECT ISNULL(SUM(CASE WHEN UPPER(ISNULL(Status, '')) = 'ACTIVE' THEN ISNULL(UsedDevices, 0) ELSE 0 END), 0) AS TotalOnline
+      FROM dbo.PassHistory
+    `);
+    const totalOnline = Number(onlineRes.recordset[0]?.TotalOnline || 0);
+
+    let totalGuests = 0;
+    io.sockets.sockets.forEach((sock) => {
+      if (String(sock.data?.role || '').toUpperCase() === 'GUEST') {
+        totalGuests += 1;
+      }
+    });
+
+    const langRes = await pool.request().query(`
+      SELECT
+        SUM(CASE WHEN UPPER(ISNULL(LangCode, 'VI')) = 'VI' THEN 1 ELSE 0 END) AS LangVI,
+        SUM(CASE WHEN UPPER(ISNULL(LangCode, 'VI')) = 'EN' THEN 1 ELSE 0 END) AS LangEN,
+        SUM(CASE WHEN UPPER(ISNULL(LangCode, 'VI')) = 'FR' THEN 1 ELSE 0 END) AS LangFR,
+        SUM(CASE WHEN UPPER(ISNULL(LangCode, 'VI')) = 'JA' THEN 1 ELSE 0 END) AS LangJA,
+        SUM(CASE WHEN UPPER(ISNULL(LangCode, 'VI')) = 'KO' THEN 1 ELSE 0 END) AS LangKO
+      FROM dbo.AnalyticsEvents
+      ${dateFilterSql}
+    `);
+
+    const topPlaysRes = await pool.request().query(`
+      SELECT TOP 10
+        e.ExhibitID,
+        e.ExhibitCode,
+        e.Title_VI,
+        e.ZoneName,
+        COUNT(a.EventID) AS PlayCount
+      FROM dbo.AnalyticsEvents a
+      INNER JOIN dbo.Exhibits e ON e.ExhibitID = a.ExhibitID
+      WHERE a.EventType = 'PLAY_START'
+      ${dateFilterSql ? dateFilterSql.replace('WHERE ', 'AND a.') : ''}
+      GROUP BY e.ExhibitID, e.ExhibitCode, e.Title_VI, e.ZoneName
+      ORDER BY PlayCount DESC
+    `);
+
+    const replayRes = await pool.request().query(`
+      SELECT TOP 10
+        e.ExhibitID,
+        e.ExhibitCode,
+        e.Title_VI,
+        SUM(CASE WHEN a.EventType = 'REPLAY_EVENT' THEN 1 ELSE 0 END) AS ReplayCount,
+        SUM(CASE WHEN a.EventType = 'SEEK_BACKWARD' THEN 1 ELSE 0 END) AS SeekBackwardCount,
+        COUNT(a.EventID) AS TotalReplayEvents
+      FROM dbo.AnalyticsEvents a
+      INNER JOIN dbo.Exhibits e ON e.ExhibitID = a.ExhibitID
+      WHERE a.EventType IN ('REPLAY_EVENT', 'SEEK_BACKWARD')
+      ${dateFilterSql ? dateFilterSql.replace('WHERE ', 'AND a.') : ''}
+      GROUP BY e.ExhibitID, e.ExhibitCode, e.Title_VI
+      ORDER BY TotalReplayEvents DESC
+    `);
+
+    const langRow = langRes.recordset[0] || {};
+    res.json({
+      liveStats: {
+        TotalOnline: totalOnline,
+        TotalGuests: totalGuests,
+        LangVI: Number(langRow.LangVI || 0),
+        LangEN: Number(langRow.LangEN || 0),
+        LangFR: Number(langRow.LangFR || 0),
+        LangJA: Number(langRow.LangJA || 0),
+        LangKO: Number(langRow.LangKO || 0),
+      },
+      topExhibits: topPlaysRes.recordset || [],
+      replayStats: replayRes.recordset || [],
+    });
+  } catch (err: any) {
+    res.status(500).json({ message: err.message || 'Lỗi tải báo cáo thống kê' });
+  }
+});
+
+// ================= SOCKET.IO REALTIME =================
+io.on('connection', (socket) => {
+  const initialRole = String(socket.handshake.query?.role || 'GUEST').toUpperCase();
+  socket.data.role = initialRole;
+  io.emit('LIVE_STATS_UPDATED');
+
+  socket.on('UPDATE_ROLE', (payload: any) => {
+    const nextRole = String(payload?.role || payload || 'GUEST').toUpperCase();
+    socket.data.role = nextRole;
+    io.emit('LIVE_STATS_UPDATED');
+  });
+
+  socket.on('disconnect', () => {
+    io.emit('LIVE_STATS_UPDATED');
+  });
+});
+
+ensureAnalyticsSchema().finally(() => {
+  server.listen(PORT, () => {
+    console.log(`🚀 Server đang chạy tại: http://localhost:${PORT}`);
+    console.log(`✅ Đã kết nối SQL Server (${dbConfig.database}) thành công!`);
+  });
 });
