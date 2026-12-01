@@ -3,8 +3,8 @@ import cors from 'cors';
 import http from 'http';
 import { Server as SocketIOServer } from 'socket.io';
 import sql from 'mssql';
-import { ExhibitBus } from './bus/exhibitBus';
-import { PassDao } from './dao/passDao';
+import exhibitBus from './bus/exhibitBus';
+import passDao from './dao/passDao';
 
 const app = express();
 const server = http.createServer(app);
@@ -65,9 +65,6 @@ async function setPassStatusSQL(passId: string, newStatus: string, usedDevices?:
     `);
   }
 }
-
-const exhibitBus = new ExhibitBus(dbConfig);
-const passDao = new PassDao(dbConfig);
 
 // Theo dõi heartbeat theo từng mã PIN (hỗ trợ cả nhiều thiết bị dùng chung 1 mã)
 const activePinHeartbeats = new Map<string, { lastSeen: number; sessions: number }>();
@@ -166,7 +163,7 @@ app.get('/api/health', async (_req, res) => {
 // ================= EXHIBITS API =================
 app.get('/api/exhibits', async (_req, res) => {
   try {
-    const data = await exhibitBus.getAllExhibits();
+    const data = await exhibitBus.getPublicExhibits();
     res.json(data);
   } catch (err: any) {
     res.status(500).json({ message: err.message || 'Lỗi tải danh sách hiện vật' });
@@ -299,6 +296,12 @@ app.post('/api/passes/verify', async (req, res) => {
     }
 
     const result = await passDao.verifyAndActivatePass(cleanId);
+    if (!result || result.valid === false) {
+      return res.status(400).json({
+        success: false,
+        message: result?.message || 'Mã PIN không hợp lệ.',
+      });
+    }
     touchPinHeartbeat(cleanId, 1);
     io.emit('PASS_UPDATED', { passId: cleanId });
     io.emit('LIVE_STATS_UPDATED');
