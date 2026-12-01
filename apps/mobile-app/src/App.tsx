@@ -32,14 +32,15 @@ export default function App() {
   };
 
   // Khi khách bấm nút Chìa khóa -> Chọn "Đăng xuất"
-  const handlePassLogout = async () => {
+   const handlePassLogout = async () => {
     if (!activePin) return;
     try {
-      await fetch(`${apiBaseUrl}/api/passes/release`, {
+      const res = await fetch(`${apiBaseUrl}/api/passes/release`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ passId: activePin, immediate: true }),
       });
+      await res.json().catch(() => null);
     } catch (err) {
       console.error('Lỗi khi cập nhật trạng thái ngưng hoạt động:', err);
     } finally {
@@ -67,8 +68,10 @@ export default function App() {
         .then((res) => res.json())
         .then((data) => {
           // Nếu vé đã bị Admin khóa (REVOKED) hoặc hết hạn 24h (EXPIRED) thì tự đăng xuất
-          if (!data.valid) {
+         // Nếu vé hết 1 ngày (requireNewPin), bị khóa (REVOKED) hoặc hết hạn (EXPIRED) -> xóa PIN cũ và thoát phiên
+          if (!data.valid || data.requireNewPin) {
             sessionStorage.removeItem(SESSION_PIN_KEY);
+            localStorage.removeItem('MUSEUM_ACTIVE_PIN');
             setActivePin(null);
           }
         })
