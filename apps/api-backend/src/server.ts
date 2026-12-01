@@ -3,8 +3,8 @@ import cors from 'cors';
 import http from 'http';
 import { Server as SocketIOServer } from 'socket.io';
 import sql from 'mssql';
-import exhibitBus from './bus/exhibitBus';
-import passDao from './dao/passDao';
+import { exhibitBus } from './bus/exhibitBus';
+import { passDao } from './dao/passDao';
 
 const app = express();
 const server = http.createServer(app);
