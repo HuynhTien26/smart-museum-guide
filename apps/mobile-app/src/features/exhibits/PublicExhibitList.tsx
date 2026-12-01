@@ -1169,10 +1169,14 @@ export const PublicExhibitList: React.FC<Props> = ({
       });
       const result = await response.json();
       if (result.success) {
-        // [UC-15] Xác thực thành công: Gán quyền isUnlocked = true
+        const finalPin = result.newPin || cleanPin;
+        if (result.pinChanged && result.message) {
+          alert(result.message);
+        }
+        setPinInput(finalPin);
         setIsUnlocked(true);
         setModalStep('NONE');
-        onPassActivated(cleanPin);
+        onPassActivated(finalPin);
       } else {
         setPinError(result.message || t.errEmptyPin);
       }

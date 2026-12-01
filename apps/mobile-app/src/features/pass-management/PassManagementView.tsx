@@ -38,7 +38,8 @@ export const PassManagementView: React.FC<Props> = ({
     setIsChecking(true);
     setErrorMsg('');
 
-     const response = await fetch(`http://${window.location.hostname}:3000/api/passes/verify`, {
+    try {
+      const response = await fetch(`http://${window.location.hostname}:3000/api/passes/verify`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ passId: cleanPin }),
@@ -46,16 +47,12 @@ export const PassManagementView: React.FC<Props> = ({
       const result = await response.json();
 
       if (result.success) {
-        // Kích hoạt thành công, mở luồng âm thanh
-        onVerifiedSuccess(cleanPin);
-      } else if (result.requireNewPin) {
-        // Mã PIN đã sử dụng đủ 1 ngày và đã đăng xuất -> bắt buộc đổi/nhập mã PIN mới
-        setErrorMsg(
-          result.message ||
-            'Mã PIN đã sử dụng đủ 1 ngày và đã đăng xuất. Vui lòng đổi/nhập mã PIN mới để tiếp tục.'
-        );
+        const finalPin = result.newPin || cleanPin;
+        if (result.pinChanged && result.message) {
+          alert(result.message);
+        }
+        onVerifiedSuccess(finalPin);
       } else {
-        // [UC-15] Cảnh báo cho khách khi mã PIN sai hoặc hết hạn
         setErrorMsg(result.message || 'Mã PIN không tồn tại hoặc đã hết hạn.');
       }
     } catch {

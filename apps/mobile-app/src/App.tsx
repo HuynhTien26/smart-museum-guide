@@ -2,7 +2,7 @@
  * apps/mobile-app/src/App.tsx
  */
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { PublicExhibitList } from './features/exhibits/PublicExhibitList';
 import { realtimeBus } from '../../../packages/shared/services/realtimeEventBus';
 import { realtimeSyncService } from '../../../packages/shared/services/realtimeSyncService';
@@ -15,6 +15,11 @@ export default function App() {
     return sessionStorage.getItem(SESSION_PIN_KEY);
   });
 
+  const activePinRef = useRef<string | null>(activePin);
+  useEffect(() => {
+    activePinRef.current = activePin;
+  }, [activePin]);
+
   const hasActivePass = activePin !== null;
   const apiBaseUrl = `http://${window.location.hostname}:3000`;
 
@@ -26,27 +31,30 @@ export default function App() {
   // Khi khách kích hoạt PIN thành công
   const handlePassActivated = (pin: string) => {
     const cleanPin = pin.trim().toUpperCase();
+    activePinRef.current = cleanPin;
     setActivePin(cleanPin);
     sessionStorage.setItem(SESSION_PIN_KEY, cleanPin);
     realtimeBus.publish('PASS_ACTIVATED', { pin: cleanPin });
   };
 
   // Khi khách bấm nút Chìa khóa -> Chọn "Đăng xuất"
-   const handlePassLogout = async () => {
-    if (!activePin) return;
+  const handlePassLogout = async () => {
+    const pinToRelease = activePinRef.current || activePin;
+    sessionStorage.removeItem(SESSION_PIN_KEY);
+    localStorage.removeItem('MUSEUM_ACTIVE_PIN');
+    activePinRef.current = null;
+    setActivePin(null);
+
+    if (!pinToRelease) return;
     try {
       const res = await fetch(`${apiBaseUrl}/api/passes/release`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ passId: activePin, immediate: true }),
+        body: JSON.stringify({ passId: pinToRelease, immediate: true }),
       });
       await res.json().catch(() => null);
     } catch (err) {
       console.error('Lỗi khi cập nhật trạng thái ngưng hoạt động:', err);
-    } finally {
-      sessionStorage.removeItem(SESSION_PIN_KEY);
-      localStorage.removeItem('MUSEUM_ACTIVE_PIN');
-      setActivePin(null);
     }
   };
 
@@ -60,18 +68,21 @@ export default function App() {
     if (!activePin) return;
 
     const sendKeepAlive = () => {
+      const currentPin = activePinRef.current;
+      if (!currentPin) return;
+
       fetch(`${apiBaseUrl}/api/passes/keepalive`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ passId: activePin }),
+        body: JSON.stringify({ passId: currentPin }),
       })
         .then((res) => res.json())
         .then((data) => {
-          // Nếu vé đã bị Admin khóa (REVOKED) hoặc hết hạn 24h (EXPIRED) thì tự đăng xuất
-         // Nếu vé hết 1 ngày (requireNewPin), bị khóa (REVOKED) hoặc hết hạn (EXPIRED) -> xóa PIN cũ và thoát phiên
+          if (activePinRef.current !== currentPin) return;
           if (!data.valid || data.requireNewPin) {
             sessionStorage.removeItem(SESSION_PIN_KEY);
             localStorage.removeItem('MUSEUM_ACTIVE_PIN');
+            activePinRef.current = null;
             setActivePin(null);
           }
         })
@@ -87,11 +98,11 @@ export default function App() {
   // Giải phóng thiết bị khi khách đóng hẳn tab web
   useEffect(() => {
     const handleUnload = () => {
-      if (activePin) {
+      if (activePinRef.current) {
         fetch(`${apiBaseUrl}/api/passes/release`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ passId: activePin, immediate: false }),
+          body: JSON.stringify({ passId: activePinRef.current, immediate: false }),
           keepalive: true,
         });
       }
@@ -103,7 +114,7 @@ export default function App() {
       window.removeEventListener('pagehide', handleUnload);
       window.removeEventListener('unload', handleUnload);
     };
-  }, [activePin, apiBaseUrl]);
+  }, [apiBaseUrl]);
 
   return (
     <div className="mobile-app-root min-h-screen bg-[#0b0b0a]">
