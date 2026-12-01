@@ -2,25 +2,34 @@ name: Backend Pipeline
 
 on:
   push:
-    branches: [ "main" ]
+    branches: [ "main", "develop", "staging" ]
     paths:
-      - 'apps/api-backend/**' # Chỉ chạy khi có thay đổi ở backend
+      - 'apps/api-backend/**'
+      - 'packages/shared/**'
 
 jobs:
   build-and-deploy-backend:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Source Code
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
 
       - name: Setup Node.js
-        uses: actions/setup-node@v3
+        uses: actions/setup-node@v4
         with:
-          node-version: '18'
+          node-version: '20'
+          cache: 'pnpm'
 
-      - name: Install Backend Dependencies
-        working-directory: ./apps/api-backend
-        run: npm install
+      - name: Install Monorepo Dependencies
+        run: pnpm install --no-frozen-lockfile
+
+      - name: Typecheck & Build Backend
+        run: pnpm --filter ./apps/api-backend... run build
 
       # - name: Deploy Backend to Server
       #   uses: appleboy/ssh-action@master
@@ -31,5 +40,5 @@ jobs:
       #     script: |
       #       cd /var/www/museum-api-backend
       #       git pull origin main
-      #       npm install
+      #       pnpm install
       #       pm2 restart museum-backend
