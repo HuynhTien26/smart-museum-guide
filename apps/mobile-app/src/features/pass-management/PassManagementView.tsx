@@ -38,8 +38,7 @@ export const PassManagementView: React.FC<Props> = ({
     setIsChecking(true);
     setErrorMsg('');
 
-    try {
-      const response = await fetch('http://localhost:3000/api/passes/verify', {
+     const response = await fetch(`http://${window.location.hostname}:3000/api/passes/verify`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ passId: cleanPin }),
@@ -49,12 +48,18 @@ export const PassManagementView: React.FC<Props> = ({
       if (result.success) {
         // Kích hoạt thành công, mở luồng âm thanh
         onVerifiedSuccess(cleanPin);
+      } else if (result.requireNewPin) {
+        // Mã PIN đã sử dụng đủ 1 ngày và đã đăng xuất -> bắt buộc đổi/nhập mã PIN mới
+        setErrorMsg(
+          result.message ||
+            'Mã PIN đã sử dụng đủ 1 ngày và đã đăng xuất. Vui lòng đổi/nhập mã PIN mới để tiếp tục.'
+        );
       } else {
         // [UC-15] Cảnh báo cho khách khi mã PIN sai hoặc hết hạn
         setErrorMsg(result.message || 'Mã PIN không tồn tại hoặc đã hết hạn.');
       }
     } catch {
-      setErrorMsg('Không kết nối được Server API (http://localhost:3000).');
+      setErrorMsg(`Không kết nối được Server API (http://${window.location.hostname}:3000).`);
     } finally {
       setIsChecking(false);
     }
