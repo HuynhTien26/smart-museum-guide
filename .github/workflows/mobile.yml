@@ -2,32 +2,36 @@ name: Mobile App Pipeline
 
 on:
   push:
-    branches: [ "main"]
+    branches: [ "main", "develop", "staging" ]
     paths:
       - 'apps/mobile-app/**'
-      - 'packages/shared/**' # Chạy cả khi code dùng chung thay đổi
+      - 'packages/shared/**'
 
 jobs:
   build-mobile-app:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Source Code
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
 
       - name: Setup Node.js
-        uses: actions/setup-node@v3
+        uses: actions/setup-node@v4
         with:
-          node-version: '18'
+          node-version: '20'
+          cache: 'pnpm'
 
-      - name: Install Dependencies
-        working-directory: ./apps/mobile-app
-        run: npm install
+      - name: Install Monorepo Dependencies
+        run: pnpm install --no-frozen-lockfile
 
       - name: Build Mobile App
-        working-directory: ./apps/mobile-app
         env:
-          VITE_API_URL: ${{ secrets.PRODUCTION_API_URL }} 
-        run: npm run build
+          VITE_API_URL: ${{ secrets.PRODUCTION_API_URL || 'http://localhost:3000' }}
+        run: pnpm --filter ./apps/mobile-app... run build --if-present
 
       # - name: Deploy Mobile App to Netlify
       #   uses: nwtgck/actions-netlify@v2.0
